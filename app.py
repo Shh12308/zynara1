@@ -2126,23 +2126,42 @@ async def ask_universal(req: Request, res: Response):
     # Default: Agent Chat Path (Tool Calling)
     async def chat_stream():
         result = {}
-        async for event in _stream_agent_response(
-            prompt=prompt,
-            conversation_id=conv_id,
-            model_key=model_key,
-            mode=mode,
-            user_id=user_id,
-            result=result,
-            project_instructions=project_instructions
-        ):
-            yield event
+        stream_error = None
+
+        try:
+            async for event in _stream_agent_response(
+                prompt=prompt,
+                conversation_id=conv_id,
+                model_key=model_key,
+                mode=mode,
+                user_id=user_id,
+                result=result,
+                project_instructions=project_instructions
+            ):
+                yield event
+        except asyncio.CancelledError:
+            # The browser disconnected; allow the server to stop the task cleanly.
+            logger.info("Chat stream cancelled by client for conversation %s", conv_id)
+            raise
+        except Exception as exc:
+            stream_error = str(exc)
+            logger.exception("Free AI chat stream failed for conversation %s", conv_id)
+            result["text"] = result.get("text", "") or (
+                "Sorry, the chat stream encountered a backend error. Please try again."
+            )
+            yield sse({
+                "type": "text_delta",
+                "content": "\\n\\n*The response stream was interrupted. Please try again.*"
+            })
 
         full_response = result.get("text", "")
         try:
-            await save_message(user_id, conv_id, "assistant", full_response)
-        except Exception as e:
-            logger.error(f"Failed to save chat response: {e}")
+            if full_response:
+                await save_message(user_id, conv_id, "assistant", full_response)
+        except Exception:
+            logger.exception("Failed to save chat response for conversation %s", conv_id)
 
+        # Always terminate a successfully connected SSE response with a done event.
         yield sse({"type": "done", "conversation_id": conv_id})
 
     return StreamingResponse(
