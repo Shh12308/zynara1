@@ -60,34 +60,29 @@ GROQ_MAX_RETRIES = 3
 app = FastAPI(
     title="HeloxAI Pro",
     description="Agentic AI Backend with Tools, Code Execution, Projects & Memory",
-    version="5.0.0" 
+    version="5.1.0" 
 )
 
 # =========================
 # MODEL CONFIGURATION
 # =========================
-OPENAI_CHAT_MODEL = "gpt-4o-mini"
-OPENAI_VISION_MODEL = "gpt-4o-mini"
-GROQ_STT_MODEL = "whisper-large-v3"
-OPENAI_TTS_MODEL = "tts-1"
-OPENAI_IMAGE_MODEL = "gpt-image-1"
+# Model IDs are configurable without editing source code.
+OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
+OPENAI_REASONING_MODEL = os.getenv("OPENAI_REASONING_MODEL", OPENAI_CHAT_MODEL)
+OPENAI_FAST_MODEL = os.getenv("OPENAI_FAST_MODEL", OPENAI_CHAT_MODEL)
+OPENAI_VISION_MODEL = os.getenv("OPENAI_VISION_MODEL", "gpt-4o-mini")
+GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile")
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
+OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "tts-1")
+OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1")
 
 MODEL_ROUTING = {
-    "helox": {
-        "chat": OPENAI_CHAT_MODEL,
-        "vision": OPENAI_VISION_MODEL,
-        "provider": "openai"
-    },
-    "chatgpt": {
-        "chat": "gpt-4o-mini",
-        "vision": "gpt-4o-mini",
-        "provider": "openai"
-    },
-    "chatz": {
-        "chat": OPENAI_CHAT_MODEL,
-        "vision": OPENAI_VISION_MODEL,
-        "provider": "openai"
-    },
+    "helox": {"chat": OPENAI_CHAT_MODEL, "vision": OPENAI_VISION_MODEL, "provider": "openai"},
+    "chatgpt": {"chat": OPENAI_CHAT_MODEL, "vision": OPENAI_VISION_MODEL, "provider": "openai"},
+    "chatz": {"chat": OPENAI_CHAT_MODEL, "vision": OPENAI_VISION_MODEL, "provider": "openai"},
+    "fast": {"chat": OPENAI_FAST_MODEL, "vision": OPENAI_VISION_MODEL, "provider": "openai"},
+    "reasoning": {"chat": OPENAI_REASONING_MODEL, "vision": OPENAI_VISION_MODEL, "provider": "openai"},
+    "groq": {"chat": GROQ_CHAT_MODEL, "vision": None, "provider": "groq"},
 }
 
 # =========================
@@ -479,15 +474,18 @@ async def save_message(user_id: str, conv_id: str, role: str, content: str):
     }
     await _execute_supabase_with_retry(supabase.table("messages").insert(data))
 
-async def get_history(conv_id: str, limit: int = 6):
+async def get_history(conv_id: str, limit: int = 20):
+    """Return the most recent messages in chronological order."""
     res = await _execute_supabase_with_retry(
         supabase.table("messages")
         .select("role, content")
         .eq("conversation_id", conv_id)
-        .order("created_at", desc=False)
-        .limit(limit)
+        .order("created_at", desc=True)
+        .limit(max(1, min(int(limit), 100)))
     )
-    return [{"role": m["role"], "content": m["content"]} for m in (res.data or [])]
+    rows = list(res.data or [])
+    rows.reverse()
+    return [{"role": m["role"], "content": m["content"]} for m in rows]
 
 async def get_or_create_conversation(
     user_id: str,
@@ -503,11 +501,13 @@ async def get_or_create_conversation(
             for _retry in range(3):
                 check = await _execute_supabase_with_retry(
                     supabase.table("conversations")
-                    .select("id")
+                    .select("id, user_id")
                     .eq("id", proposed_id)
                     .limit(1)
                 )
                 if check.data:
+                    if check.data[0].get("user_id") != user_id:
+                        raise HTTPException(status_code=404, detail="Chat not found")
                     _conv_creation_locks.pop(lock_key, None)
                     return proposed_id
                 if _retry < 2:
@@ -835,36 +835,13 @@ async def generate_image_openai_sync(
 # =========================
 async def execute_python_code(code: str) -> str:
     """
-    Executes Python code in a restricted subprocess.
-    Allows the LLM to perform calculations and data analysis.
+    Code execution is disabled until an isolated container sandbox is configured.
+    Never run model-generated code directly in the API server process/container.
     """
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".py", delete=False, mode="w") as f:
-            f.write(code)
-            temp_path = f.name
-            
-        process = await asyncio.create_subprocess_exec(
-            "python3", temp_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
-        
-        output = stdout.decode('utf-8', errors='ignore')
-        error = stderr.decode('utf-8', errors='ignore')
-        
-        if process.returncode != 0:
-            return f"Error during execution:\n{error}"
-        return output if output else "(No output)"
-        
-    except asyncio.TimeoutError:
-        return "Execution timed out after 10 seconds."
-    except Exception as e:
-        return f"Failed to execute code: {str(e)}"
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+    return (
+        "Python execution is temporarily unavailable because a secure isolated "
+        "execution sandbox has not been configured."
+    )
 
 # =========================
 # FAL.AI VIDEO GENERATION
@@ -1473,135 +1450,139 @@ async def _stream_agent_response(
     result: dict,
     project_instructions: str = ""
 ):
-    """
-    Handle text chat with OpenAI Tool Calling (Agent mode).
-    The LLM can autonomously decide to search the web or execute Python code.
-    """
+    """Bounded multi-step agent loop. Python execution stays disabled until sandboxed."""
     model_config = MODEL_ROUTING.get(model_key, MODEL_ROUTING["helox"])
     chat_model = model_config["chat"]
+    provider = model_config.get("provider", "openai")
 
-    # Define tools available to the LLM
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "web_search",
-                "description": "Search the web for current information, news, weather, or facts.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "The search query."}
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "execute_python_code",
-                "description": "Execute Python code to perform calculations, data analysis, or solve math problems. Print results to stdout.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {"type": "string", "description": "The Python code to execute."}
-                    },
-                    "required": ["code"]
-                }
+    if provider == "groq":
+        api_url = "https://api.groq.com/openai/v1/chat/completions"
+        api_headers = get_groq_headers()
+    else:
+        api_url = "https://api.openai.com/v1/chat/completions"
+        api_headers = get_openai_headers()
+
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for current information and sources.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False
             }
         }
-    ]
+    }]
 
     system_prompt = get_system_prompt(prompt, project_instructions)
     if mode == "finance":
         system_prompt = FINANCE_SYSTEM_PROMPT
 
     messages = [{"role": "system", "content": system_prompt}]
-
     try:
-        history = await get_history(conversation_id, limit=6)
+        history = await get_history(conversation_id, limit=20)
+        # /ask/universal persists the current user turn before starting this stream.
+        if history and history[-1].get("role") == "user" and history[-1].get("content") == prompt:
+            history = history[:-1]
         messages.extend(history)
     except Exception as e:
-        logger.warning(f"Failed to load history: {e}")
-
+        logger.warning("Failed to load history: %s", e)
     messages.append({"role": "user", "content": prompt})
 
-    # Step 1: Non-streaming call to decide if tools are needed
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers=get_openai_headers(),
-            json={
-                "model": chat_model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "max_tokens": 4096
-            }
-        )
-        
-        if resp.status_code != 200:
-            error_body = resp.text
-            logger.error(f"OpenAI Agent Error {resp.status_code}: {error_body}")
-            yield sse({"type": "text_delta", "content": f"\n\n*Error: {error_body}*"})
-            result["text"] = f"[Error: {error_body}]"
-            return
-            
-        resp_data = resp.json()
-        choice = resp_data["choices"][0]
-        message = choice["message"]
-        
-        # Step 2: If tools are called, execute them and stream the final response
-        if message.get("tool_calls"):
-            messages.append(message)
-            
-            for tool_call in message["tool_calls"]:
-                func_name = tool_call["function"]["name"]
+    max_rounds = max(1, min(int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "5")), 8))
+    full_response = ""
+
+    async with httpx.AsyncClient(timeout=90) as client:
+        for round_index in range(max_rounds + 1):
+            payload = {"model": chat_model, "messages": messages, "max_tokens": 4096}
+            if round_index < max_rounds:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+
+            try:
+                resp = await client.post(api_url, headers=api_headers, json=payload)
+            except httpx.HTTPError:
+                logger.exception("Agent provider request failed")
+                error_text = "The AI provider could not be reached. Please try again."
+                yield sse({"type": "text_delta", "content": error_text})
+                result["text"] = error_text
+                return
+
+            if resp.status_code != 200:
+                logger.error("Agent provider error %s: %s", resp.status_code, resp.text[:2000])
+                error_text = f"The AI provider returned an error ({resp.status_code}). Please try again."
+                yield sse({"type": "text_delta", "content": error_text})
+                result["text"] = error_text
+                return
+
+            try:
+                assistant_message = resp.json()["choices"][0]["message"]
+            except (KeyError, IndexError, ValueError):
+                error_text = "The AI provider returned an unexpected response."
+                yield sse({"type": "text_delta", "content": error_text})
+                result["text"] = error_text
+                return
+
+            tool_calls = assistant_message.get("tool_calls") or []
+            if not tool_calls:
+                final_text = assistant_message.get("content") or ""
+                for i in range(0, len(final_text), 48):
+                    chunk = final_text[i:i + 48]
+                    full_response += chunk
+                    yield sse({"type": "text_delta", "content": chunk})
+                result["text"] = full_response
+                return
+
+            messages.append(assistant_message)
+            for tool_call in tool_calls:
+                fn = tool_call.get("function") or {}
+                tool_name = fn.get("name")
                 try:
-                    args = json.loads(tool_call["function"]["arguments"])
-                except:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (TypeError, json.JSONDecodeError):
                     args = {}
-                
-                tool_call_id = tool_call["id"]
-                
-                if func_name == "web_search":
-                    query = args.get("query", prompt)
+                tool_id = tool_call.get("id", "")
+
+                if tool_name == "web_search":
+                    query = str(args.get("query") or prompt).strip()[:500]
                     yield sse({"type": "status", "message": f"Searching the web for: {query}..."})
-                    
                     search_context, search_html = await perform_web_search_formatted(query)
                     if search_html:
                         yield sse({"type": "search_results", "html": search_html})
-                        
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "name": func_name,
-                        "content": search_context
-                    })
-                    
-                elif func_name == "execute_python_code":
-                    code = args.get("code", "")
-                    yield sse({"type": "status", "message": "Executing Python code..."})
-                    
-                    output = await execute_python_code(code)
-                    yield sse({"type": "status", "message": "Code execution complete."})
-                    
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "name": func_name,
-                        "content": output
-                    })
-                    
-        # Step 3: Stream the final response back to the user
-        yield sse({"type": "status", "message": ""}) # Clear status
-        
-        full_response = ""
-        async for delta in stream_openai_chat(messages, model=chat_model):
-            full_response += delta
-            yield sse({"type": "text_delta", "content": delta})
-            
+                    tool_content = search_context[:20000]
+                else:
+                    tool_content = "Tool unavailable on this server."
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_id,
+                    "content": tool_content
+                })
+            yield sse({"type": "status", "message": ""})
+
+    # The model exhausted its tool budget; ask it to finish from gathered evidence.
+    messages.append({
+        "role": "system",
+        "content": "Tool-use limit reached. Answer now using the information already gathered."
+    })
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            resp = await client.post(
+                api_url, headers=api_headers,
+                json={"model": chat_model, "messages": messages, "max_tokens": 4096}
+            )
+            resp.raise_for_status()
+            final_text = resp.json()["choices"][0]["message"].get("content") or ""
+            for i in range(0, len(final_text), 48):
+                chunk = final_text[i:i + 48]
+                full_response += chunk
+                yield sse({"type": "text_delta", "content": chunk})
         result["text"] = full_response
+    except Exception:
+        logger.exception("Agent finalization failed")
+        result["text"] = full_response or "I couldn't complete the response. Please try again."
 
 # =========================
 # ENDPOINTS
