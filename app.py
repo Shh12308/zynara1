@@ -129,7 +129,7 @@ PROVIDER_LABELS = {
 # =========================
 # CORS CONFIGURATION
 # =========================
-service_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SERVICE_URL") or "https://heloxai2.onrender.com"
+service_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SERVICE_URL") or "https://api.heloxai.xyz"
 frontend_url = os.getenv("FRONTEND_URL", service_url)
 
 allowed_origins = list({
