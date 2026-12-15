@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Request, Response, HTTPException, UploadFile, File, Query, Form, Header
 from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -55,6 +56,16 @@ MAX_FILE_SIZE = 20 * 1024 * 1024
 MAX_TEXT_LENGTH = 100000
 MAX_IMAGE_SIZE = 20 * 1024 * 1024
 
+# HeloxAI watermark settings. The logo is fetched from the public URL and cached.
+WATERMARK_LOGO_URL = os.getenv("WATERMARK_LOGO_URL", "https://heloxai.xyz/logo.png")
+WATERMARK_OPACITY = float(os.getenv("WATERMARK_OPACITY", "0.78"))
+WATERMARK_MARGIN = int(os.getenv("WATERMARK_MARGIN", "32"))
+WATERMARK_VIDEO_LOGO_WIDTH = int(os.getenv("WATERMARK_VIDEO_LOGO_WIDTH", "180"))
+GENERATED_MEDIA_DIR = Path(os.getenv("GENERATED_MEDIA_DIR", "/tmp/heloxai-generated-media"))
+GENERATED_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+PUBLIC_API_BASE_URL = os.getenv("PUBLIC_API_BASE_URL", "").rstrip("/")
+_logo_bytes_cache: Optional[bytes] = None
+
 SESSION_DURATION = 365 * 24 * 60 * 60
 REFRESH_THRESHOLD = 7 * 24 * 60 * 60
 
@@ -66,6 +77,10 @@ app = FastAPI(
     description="Agentic AI Backend with Tools, Code Execution, Projects & Memory",
     version="6.0.0" 
 )
+
+# Watermarked video files are served from this directory. On ephemeral hosting,
+# files remain available for the lifetime of the running instance.
+app.mount("/generated-media", StaticFiles(directory=str(GENERATED_MEDIA_DIR)), name="generated-media")
 
 # =========================
 # MODEL CONFIGURATION
@@ -1010,6 +1025,107 @@ async def openai_chat_sync(messages: list, model: str = "gpt-4o-mini", max_token
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"]
 
+async def get_watermark_logo_bytes() -> bytes:
+    """Fetch and cache the HeloxAI logo PNG used for image/video watermarks."""
+    global _logo_bytes_cache
+    if _logo_bytes_cache:
+        return _logo_bytes_cache
+
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        response = await client.get(WATERMARK_LOGO_URL)
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").lower()
+        if "image" not in content_type and not response.content.startswith(b"\x89PNG"):
+            raise Exception("Watermark logo URL did not return a valid image.")
+        if len(response.content) > 10 * 1024 * 1024:
+            raise Exception("Watermark logo is too large (maximum 10 MB).")
+        # Validate the file now so failures are reported clearly.
+        with Image.open(io.BytesIO(response.content)) as logo:
+            logo.verify()
+        _logo_bytes_cache = response.content
+        return _logo_bytes_cache
+
+
+def apply_logo_watermark_to_image_b64(image_b64: str) -> str:
+    """Overlay the cached HeloxAI PNG on a generated image and return PNG base64."""
+    image_bytes = base64.b64decode(image_b64)
+    with Image.open(io.BytesIO(image_bytes)) as source:
+        base = source.convert("RGBA")
+
+    if not _logo_bytes_cache:
+        raise Exception("Watermark logo has not been loaded.")
+    with Image.open(io.BytesIO(_logo_bytes_cache)) as source_logo:
+        logo = source_logo.convert("RGBA")
+
+    # Keep the logo crisp and proportional; target about 15% of image width.
+    target_width = max(48, min(220, int(base.width * 0.15)))
+    target_height = max(1, int(logo.height * (target_width / logo.width)))
+    logo = logo.resize((target_width, target_height), Image.Resampling.LANCZOS)
+
+    # Apply a consistent alpha multiplier without flattening the PNG transparency.
+    alpha = logo.getchannel("A").point(lambda value: int(value * max(0.0, min(1.0, WATERMARK_OPACITY))))
+    logo.putalpha(alpha)
+    margin = max(8, int(min(base.width, base.height) * 0.025))
+    x = max(0, base.width - logo.width - margin)
+    y = max(0, base.height - logo.height - margin)
+    base.alpha_composite(logo, (x, y))
+
+    output = io.BytesIO()
+    base.save(output, format="PNG", optimize=True)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+async def watermark_video_url(video_url: str) -> str:
+    """Download a generated video, burn in the logo with FFmpeg, and return its URL."""
+    logo_bytes = await get_watermark_logo_bytes()
+    file_id = uuid.uuid4().hex
+    input_path = GENERATED_MEDIA_DIR / f"{file_id}-original.mp4"
+    output_path = GENERATED_MEDIA_DIR / f"{file_id}.mp4"
+    logo_path = GENERATED_MEDIA_DIR / f"{file_id}-logo.png"
+
+    try:
+        total_bytes = 0
+        async with httpx.AsyncClient(timeout=httpx.Timeout(240, connect=30), follow_redirects=True) as client:
+            async with client.stream("GET", video_url) as response:
+                response.raise_for_status()
+                with input_path.open("wb") as output_file:
+                    async for chunk in response.aiter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > 750 * 1024 * 1024:
+                            raise Exception("Generated video exceeds the 750 MB watermarking limit.")
+                        output_file.write(chunk)
+
+        logo_path.write_bytes(logo_bytes)
+        filter_complex = (
+            f"[1:v][0:v]scale2ref=w='min({WATERMARK_VIDEO_LOGO_WIDTH},main_w*0.16)':h=-1[logo][base];"
+            f"[logo]format=rgba,colorchannelmixer=aa={max(0.0, min(1.0, WATERMARK_OPACITY))}[wm];"
+            f"[base][wm]overlay=W-w-{WATERMARK_MARGIN}:H-h-{WATERMARK_MARGIN}:format=auto[v]"
+        )
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(input_path), "-i", str(logo_path),
+            "-filter_complex", filter_complex,
+            "-map", "[v]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(output_path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+            detail = stderr.decode("utf-8", errors="replace")[-2000:]
+            raise Exception(f"FFmpeg could not watermark the video: {detail}")
+
+        relative_url = f"/generated-media/{output_path.name}"
+        return f"{PUBLIC_API_BASE_URL}{relative_url}" if PUBLIC_API_BASE_URL else relative_url
+    finally:
+        for path in (input_path, logo_path):
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                logger.warning("Could not remove temporary watermark file: %s", path)
+
+
 async def generate_image_openai_sync(
     prompt: str, size: str = "1024x1024", quality: str = "medium"
 ) -> str:
@@ -1540,6 +1656,8 @@ async def _stream_image_generation(prompt: str, size: str, quality: str, result:
     yield sse({"type": "image_generating"})
     try:
         image_b64 = await generate_image_openai_sync(prompt, size=size, quality=quality)
+        await get_watermark_logo_bytes()
+        image_b64 = apply_logo_watermark_to_image_b64(image_b64)
         frames = generate_progressive_frames(image_b64, steps=8)
         for frame in frames:
             yield sse({
@@ -1623,6 +1741,9 @@ async def _stream_video_generation(prompt: str, result: dict):
                 if not video_url:
                     logger.error(f"fal.ai returned no video URL: {final_result}")
                     raise Exception("Video completed but no URL was returned by the service.")
+
+                yield sse({"type": "status", "message": "Adding HeloxAI watermark..."})
+                video_url = await watermark_video_url(video_url)
 
                 yield sse({"type": "status", "message": "Video ready!"})
                 yield sse({"type": "video", "url": video_url})
