@@ -80,7 +80,7 @@ MAX_HISTORY_CHARS = max(4000, min(int(os.getenv("MAX_HISTORY_CHARS", "50000")), 
 OPENAI_MAX_OUTPUT_TOKENS = max(256, min(int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "4096")), 8192))
 GROQ_STT_MODEL = "whisper-large-v3"
 OPENAI_TTS_MODEL = "tts-1"
-OPENAI_IMAGE_MODEL = "gpt-image-1"
+OPENAI_IMAGE_MODEL = "gpt-image-2.5-flare"
 
 MODEL_ROUTING = {
     "helox": {
