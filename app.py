@@ -894,7 +894,7 @@ async def stream_routed_chat(messages: list, prompt: str, mode: Optional[str], r
 
 
 async def stream_groq_chat(messages: list, model: str = None):
-    use_model = model or "llama-3.3-70b-versatile"
+    use_model = model or "openai/gpt-oss-120b"
     attempt = 0
     while attempt < GROQ_MAX_RETRIES:
         attempt += 1
@@ -989,7 +989,7 @@ async def stream_openai_chat(messages: list, model: str = "gpt-4o-mini"):
             raise
 
 async def groq_chat_sync(messages: list, model: str = None, max_tokens: int = 4096) -> str:
-    use_model = model or "llama-3.3-70b-versatile"
+    use_model = model or "openai/gpt-oss-120b"
     attempt = 0
     while attempt < GROQ_MAX_RETRIES:
         attempt += 1
