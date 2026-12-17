@@ -90,8 +90,8 @@ app.mount("/generated-media", StaticFiles(directory=str(GENERATED_MEDIA_DIR)), n
 # enabled for your OpenAI account after testing them.
 OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
 OPENAI_VISION_MODEL = os.getenv("OPENAI_VISION_MODEL", OPENAI_CHAT_MODEL)
-MAX_HISTORY_MESSAGES = max(2, min(int(os.getenv("MAX_HISTORY_MESSAGES", "20")), 50))
-MAX_HISTORY_CHARS = max(4000, min(int(os.getenv("MAX_HISTORY_CHARS", "50000")), 120000))
+MAX_HISTORY_MESSAGES = max(4, min(int(os.getenv("MAX_HISTORY_MESSAGES", "20")), 50))
+MAX_HISTORY_CHARS = max(40000, min(int(os.getenv("MAX_HISTORY_CHARS", "50000")), 120000))
 OPENAI_MAX_OUTPUT_TOKENS = max(256, min(int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "4096")), 8192))
 GROQ_STT_MODEL = "whisper-large-v3"
 OPENAI_TTS_MODEL = "tts-1"
