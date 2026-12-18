@@ -10,6 +10,7 @@ import io
 import tempfile
 from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from enum import Enum
 from dataclasses import dataclass
@@ -179,6 +180,28 @@ _conv_creation_locks: Dict[str, asyncio.Lock] = {}
 _new_user_lock = asyncio.Lock()
 _pending_new_user_id: Optional[str] = None
 _new_user_created_event = asyncio.Event()
+
+
+def get_current_datetime_context():
+    now_utc = datetime.now(timezone.utc)
+    now_uk = now_utc.astimezone(ZoneInfo("Europe/London"))
+
+    return f"""
+CURRENT DATE AND TIME INFORMATION:
+
+UTC: {now_utc.strftime("%A, %d %B %Y, %H:%M:%S %Z")}
+UK: {now_uk.strftime("%A, %d %B %Y, %H:%M:%S %Z")}
+UK timezone: Europe/London
+
+Instructions:
+- You have access to the current date and time above.
+- When asked for the current UK time, answer directly.
+- Do not claim you cannot check the current time.
+- Use the UK time above for UK time questions.
+- Account for GMT/BST automatically using the supplied timezone.
+- Never invent a current time.
+- For other countries, convert from UTC using the correct timezone.
+"""
 
 
 def _get_conv_lock(conv_id: str) -> asyncio.Lock:
