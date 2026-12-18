@@ -1826,12 +1826,18 @@ async def _stream_agent_response(
         )
         system_prompt += memory_block
 
-    messages = [{"role": "system", "content": system_prompt}]
-    try:
-        history = await get_history(conversation_id, limit=MAX_HISTORY_MESSAGES)
-        messages.extend(history)
-    except Exception as exc:
-        logger.warning("Failed to load history: %s", exc)
+    
+# Add current date and time to the existing system instructions
+system_prompt += "\n\n" + get_current_datetime_context()
+
+messages = [{"role": "system", "content": system_prompt}]
+
+try:
+    history = await get_history(conversation_id, limit=MAX_HISTORY_MESSAGES)
+    messages.extend(history)
+except Exception as exc:
+    logger.warning("Failed to load history: %s", exc)
+
 
     # The endpoint saves the current prompt before this function is called.
     if not (messages and messages[-1].get("role") == "user" and
