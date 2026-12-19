@@ -622,7 +622,8 @@ async def save_message(user_id: str, conv_id: str, role: str, content: str):
     await _execute_supabase_with_retry(supabase.table("messages").insert(data))
 
 
-def get_user_memories(supabase, user_id):
+
+async def get_user_memories(user_id):
     try:
         response = (
             supabase.table("user_memories")
@@ -637,8 +638,8 @@ def get_user_memories(supabase, user_id):
 
         return [
             {
-                "content": item["content"],
-                "category": item.get("category")
+                "content": item.get("content", ""),
+                "category": item.get("category", "")
             }
             for item in memories
         ]
@@ -646,6 +647,7 @@ def get_user_memories(supabase, user_id):
     except Exception as e:
         logger.warning(f"User memory lookup failed: {e}")
         return []
+
 
 
 async def get_history(conv_id: str, limit: int = None):
