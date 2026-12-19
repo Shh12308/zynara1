@@ -621,20 +621,32 @@ async def save_message(user_id: str, conv_id: str, role: str, content: str):
     }
     await _execute_supabase_with_retry(supabase.table("messages").insert(data))
 
-async def get_user_memories(user_id: str, limit: int = 20) -> List[str]:
-    """Load explicitly saved user memories; gracefully tolerate an unapplied migration."""
+
+def get_user_memories(supabase, user_id):
     try:
-        response = await _execute_supabase_with_retry(
+        response = (
             supabase.table("user_memories")
-            .select("memory")
+            .select("content, category, created_at")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
-            .limit(max(1, min(limit, 50)))
+            .limit(20)
+            .execute()
         )
-        return [row["memory"] for row in (response.data or []) if row.get("memory")]
-    except Exception as exc:
-        logger.warning("User memory lookup unavailable (apply SQL migration): %s", exc)
+
+        memories = response.data or []
+
+        return [
+            {
+                "content": item["content"],
+                "category": item.get("category")
+            }
+            for item in memories
+        ]
+
+    except Exception as e:
+        logger.warning(f"User memory lookup failed: {e}")
         return []
+
 
 async def get_history(conv_id: str, limit: int = None):
     """Return the most recent conversation turns in chronological order."""
