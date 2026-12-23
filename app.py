@@ -1005,13 +1005,11 @@ async def stream_routed_chat(
             )
 
             async for token in stream_provider_chat(provider, messages):
+                if not isinstance(token, str) or not token:
+                    continue
 
-    if not isinstance(token, str) or not token:
-        continue
-
-    emitted = True
-
-    yield provider, token
+                emitted = True
+                yield provider, token
 
             if not emitted:
                 raise RuntimeError(
