@@ -904,23 +904,45 @@ def _normalise_messages_for_claude(messages: list) -> Tuple[str, list]:
     return "\n\n".join(system_parts), merged
 
 
-async def stream_provider_chat(provider: str, messages: list, model: Optional[str] = None):
+
+async def stream_provider_chat(
+    provider: str,
+    messages: list,
+    model: Optional[str] = None
+):
     """Stream text from one provider using its native or OpenAI-compatible protocol."""
+
     api_key = PROVIDER_KEYS.get(provider)
+
     if not api_key:
-        raise RuntimeError(f"{PROVIDER_LABELS.get(provider, provider)} API key is not configured")
+        raise RuntimeError(
+            f"{PROVIDER_LABELS.get(provider, provider)} API key is not configured"
+        )
+
     model = model or PROVIDER_MODELS[provider]
     timeout = httpx.Timeout(AI_PROVIDER_TIMEOUT, connect=15.0)
 
     if provider == "claude":
         system_text, claude_messages = _normalise_messages_for_claude(messages)
-        payload = {"model": model, "max_tokens": OPENAI_MAX_OUTPUT_TOKENS,
-                   "messages": claude_messages, "stream": True}
+
+        payload = {
+            "model": model,
+            "max_tokens": OPENAI_MAX_OUTPUT_TOKENS,
+            "messages": claude_messages,
+            "stream": True
+        }
+
         if system_text:
             payload["system"] = system_text
-        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01",
-                   "content-type": "application/json"}
+
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json"
+        }
+
         url = "https://api.anthropic.com/v1/messages"
+
     else:
         endpoints = {
             "openai": "https://api.openai.com/v1/chat/completions",
@@ -929,47 +951,107 @@ async def stream_provider_chat(provider: str, messages: list, model: Optional[st
             "deepseek": "https://api.deepseek.com/chat/completions",
             "mistral": "https://api.mistral.ai/v1/chat/completions",
         }
+
+        if provider not in endpoints:
+            raise RuntimeError(f"Unsupported AI provider: {provider}")
+
         url = endpoints[provider]
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {"model": model, "messages": messages, "stream": True,
-                   "max_tokens": OPENAI_MAX_OUTPUT_TOKENS}
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        }
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "max_tokens": OPENAI_MAX_OUTPUT_TOKENS
+        }
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", url, headers=headers, json=payload) as response:
+
+        async with client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json=payload
+        ) as response:
+
             if response.status_code >= 400:
-                body = (await response.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"{PROVIDER_LABELS[provider]} API returned HTTP {response.status_code}: {body[:1200]}")
+                body = (
+                    await response.aread()
+                ).decode("utf-8", errors="replace")
+
+                raise RuntimeError(
+                    f"{PROVIDER_LABELS.get(provider, provider)} "
+                    f"API returned HTTP {response.status_code}: {body[:1200]}"
+                )
+
             async for line in response.aiter_lines():
+
                 if not line.startswith("data:"):
                     continue
-                raw = line[5:].strip()
-                if not raw:
-    continue
 
-if raw == "[DONE]":
-    logger.info("%s stream completed normally", provider)
-    continue
+                raw = line[5:].strip()
+
+                if not raw:
+                    continue
+
+                if raw == "[DONE]":
+                    logger.info(
+                        "%s stream completed normally",
+                        provider
+                    )
+                    continue
+
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+
+                if event.get("error"):
+                    raise RuntimeError(
+                        f"{PROVIDER_LABELS.get(provider, provider)} "
+                        f"stream error: {str(event['error'])[:1200]}"
+                    )
+
                 if provider == "claude":
+
                     if event.get("type") == "content_block_delta":
                         delta_obj = event.get("delta", {})
-                        if delta_obj.get("type") == "text_delta" and delta_obj.get("text"):
+
+                        if (
+                            delta_obj.get("type") == "text_delta"
+                            and delta_obj.get("text")
+                        ):
                             yield delta_obj["text"]
+
                     elif event.get("type") == "error":
-                        raise RuntimeError(f"Claude stream error: {event.get('error', {})}")
+                        raise RuntimeError(
+                            f"Claude stream error: {event.get('error', {})}"
+                        )
+
                 else:
                     try:
-                        delta = event["choices"][0].get("delta", {}).get("content")
+                        delta = (
+                            event["choices"][0]
+                            .get("delta", {})
+                            .get("content")
+                        )
                     except (KeyError, IndexError, TypeError):
                         delta = None
+
                     if isinstance(delta, str) and delta:
                         yield delta
+
                     elif isinstance(delta, list):
                         for part in delta:
-                            if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                            if (
+                                isinstance(part, dict)
+                                and part.get("type") == "text"
+                                and part.get("text")
+                            ):
                                 yield part["text"]
 
 
