@@ -943,8 +943,12 @@ async def stream_provider_chat(provider: str, messages: list, model: Optional[st
                 if not line.startswith("data:"):
                     continue
                 raw = line[5:].strip()
-                if not raw or raw == "[DONE]":
-                    continue
+                if not raw:
+    continue
+
+if raw == "[DONE]":
+    logger.info("%s stream completed normally", provider)
+    continue
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
@@ -969,29 +973,96 @@ async def stream_provider_chat(provider: str, messages: list, model: Optional[st
                                 yield part["text"]
 
 
-async def stream_routed_chat(messages: list, prompt: str, mode: Optional[str], requested: Optional[str]):
-    """Try the best configured provider; fail over only before any user-visible token."""
+
+async def stream_routed_chat(
+    messages: list,
+    prompt: str,
+    mode: Optional[str],
+    requested: Optional[str]
+):
+    """Route chat through configured providers with safe failover."""
+
     providers = choose_provider_order(prompt, mode, requested)
+
     if not providers:
-        raise RuntimeError("No AI providers are configured. Add at least one provider API key.")
+        raise RuntimeError(
+            "No AI providers are configured. Add at least one provider API key."
+        )
+
     errors = []
+
     for provider in providers:
         emitted = False
+
         try:
-            logger.info("Routing chat to %s (%s)", provider, PROVIDER_MODELS[provider])
+            provider_name = PROVIDER_LABELS.get(provider, provider)
+            model_name = PROVIDER_MODELS.get(provider, "unknown")
+
+            logger.info(
+                "[AI ROUTER] Starting provider=%s model=%s",
+                provider,
+                model_name
+            )
+
             async for token in stream_provider_chat(provider, messages):
+
+                if not isinstance(token, str) or not token:
+                    continue
+
                 emitted = True
+
                 yield provider, token
+
             if not emitted:
-                raise RuntimeError(f"{PROVIDER_LABELS[provider]} returned an empty response")
+                raise RuntimeError(
+                    f"{provider_name} returned an empty response."
+                )
+
+            logger.info(
+                "[AI ROUTER] Successfully completed provider=%s model=%s",
+                provider,
+                model_name
+            )
+
             return
+
+        except asyncio.CancelledError:
+            logger.info(
+                "[AI ROUTER] Request cancelled for provider=%s",
+                provider
+            )
+            raise
+
         except Exception as exc:
-            logger.warning("Provider %s failed: %s", provider, exc)
-            errors.append(f"{provider}: {str(exc)[:300]}")
+
+            error_message = str(exc)[:1000]
+
+            logger.exception(
+                "[AI ROUTER] Provider failed: provider=%s model=%s error=%s",
+                provider,
+                PROVIDER_MODELS.get(provider, "unknown"),
+                error_message
+            )
+
+            errors.append(
+                f"{provider}: {error_message}"
+            )
+
             if emitted:
-                # Do not splice a second model's answer into a partially streamed answer.
-                raise RuntimeError(f"{PROVIDER_LABELS[provider]} stream failed after output began") from exc
-    raise RuntimeError("All configured AI providers failed. " + " | ".join(errors))
+                raise RuntimeError(
+                    f"{PROVIDER_LABELS.get(provider, provider)} "
+                    "failed after streaming began. "
+                    "Cannot safely switch providers mid-response."
+                ) from exc
+
+            logger.warning(
+                "[AI ROUTER] Trying next available provider."
+            )
+
+    raise RuntimeError(
+        "All configured AI providers failed. "
+        + " | ".join(errors)
+    )
 
 
 async def stream_groq_chat(messages: list, model: str = None):
